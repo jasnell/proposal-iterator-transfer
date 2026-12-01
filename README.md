@@ -129,19 +129,36 @@ const t = ag.transfer(); // OK
 Every request made on the original settles on the original, and the new
 iterator starts with an empty queue.
 
-It also throws if the iterator is **locked**. Between `next()` calls, an
-iterator being consumed by a loop is idle, so without a lock the loop body
-could transfer it and the loop would quietly end early:
+It also throws if the iterator is **locked**, which has a one-sentence rule:
+
+> `transfer()` throws a `TypeError` while the iterator is being consumed by
+> an iteration that hasn't finished.
 
 ```js
 for (const x of g) {
   g.transfer();          // TypeError: `g` is locked by the loop
 }
 
-const t = g.transfer();  // OK: the loop has released its lock
+const t = g.transfer();  // OK: the loop has finished
 ```
 
-These consumers take the lock while they use an iterator:
+The rule exists for two reasons:
+
+- **Consumers would break silently.** Between `next()` calls, an iterator
+  being consumed is idle, so the loop body (or a callback, or a suspended
+  generator) could transfer it. The loop would then quietly end early, or a
+  destructuring pattern would bind `undefined` to its remaining targets.
+- **It protects engine optimizations.** Engines optimize consumers of
+  built-in iterators by keeping iteration state outside the iterator object
+  while they consume it: in registers, in locals of a built-in, or by
+  reading the underlying array or collection directly. `transfer()` moves
+  the state that lives in the object. Transferring mid-consumption would
+  leave the consumer working from stale state, so values could be delivered
+  twice or skipped, unless engines re-checked the iterator on every step and
+  gave up those optimizations. The lock rules this case out, so consumers
+  can keep optimizing as they do today.
+
+These consumers lock the iterator while they use it:
 
 - **Language constructs:** `for-of`, `for-await-of`, `yield*`, array
   destructuring (binding and assignment), and spread.
@@ -152,77 +169,47 @@ These consumers take the lock while they use an iterator:
   `every`, `find`).
 
 The lock only blocks `transfer()`. Calling `next()`, `return()`, or
-`throw()` during a loop works as it does today.
+`throw()` during a loop works as it does today. A few consequences of the
+rule:
 
-#### How the lock works
+- **Nesting.** The iterator stays locked until every consumer using it has
+  finished:
 
-Iterators get a new internal slot, `[[IterationLockCount]]`, initially 0. A
-consumer increments it after getting the iterator and decrements it when it
-finishes for any reason. On an early exit, the decrement happens after
-`return()`, so cleanup still runs.
+  ```js
+  for (const x of g) {
+    for (const y of g) break;
+    g.transfer();              // Still TypeError: the outer loop is running
+  }
+  ```
 
-It is a count, not a flag, because nested consumers can hold the same
-iterator:
+- **Early exit.** On `break` or an exception, the iterator stays locked
+  until its `return()` has run, so cleanup still happens.
+- **`yield*`.** The lock belongs to the running construct, not the object
+  that started it. A generator suspended inside `yield*` can still be
+  transferred, and the `yield*` continues in the new generator:
 
-```js
-for (const x of g) {
-  for (const y of g) break;  // Count goes 2, then back to 1
-  g.transfer();              // Still TypeError
-}
-```
+  ```js
+  function* outer() {
+    yield* src;
+    yield 'after';
+  }
 
-The lock belongs to the running construct, not the object that started it.
-A generator suspended inside `yield*` can still be transferred, and its lock
-on the inner iterator moves with it:
+  const o = outer();
+  o.next();                // `o` is now inside `yield*`
+  src.transfer();          // TypeError: `src` is locked
+  const t = o.transfer();  // OK: `o` itself is not locked
 
-```js
-function* outer() {
-  yield* src;
-  yield 'after';
-}
+  t.next();                // `yield*` continues in `t`; `src` still locked
+  t.next();                // `yield*` finished: { value: 'after', ... }
+  src.transfer();          // OK
+  ```
 
-const o = outer();
-o.next();                // `o` is now inside `yield*`
-src.transfer();          // TypeError: `src` is locked
-const t = o.transfer();  // OK: `o` itself is not locked
-
-t.next();                // `yield*` continues in `t`; `src` still locked
-t.next();                // `yield*` finished: { value: 'after', ... }
-src.transfer();          // OK
-```
-
-Destructuring can also run user code, and even suspend, between `next()`
-calls:
-
-```js
-function* g(it) {
-  const [a = yield, b] = it;  // suspends mid-pattern
-}
-```
-
-Without the lock, transferring `it` at that point would leave `b` bound to
-`undefined`.
-
-The lock can be observed only through `transfer()`, so engines can skip it
-when user code can't reach the iterator, as in `const [a, b] = arr`.
-
-#### Lock invariants
-
-- The count changes only through `AcquireIterationLock(iterator)`, which
-  returns a Lock Record, and `ReleaseIterationLock(lockRecord)`, which asserts
-  the record hasn't been released yet. Host specs such as WHATWG Streams can
-  use these operations, but user code can't.
-- Each release needs a matching Lock Record and happens at most once, so the
-  count can't go negative.
-- Consumers acquire after `GetIterator` succeeds and release at a single
-  point that covers every completion. Host specs must also release on
-  cancellation and errors.
-- Over a sync iterable, `for await` and `yield*` lock the sync iterator, not
-  the async-from-sync wrapper.
-- The count can leak upward. A construct that is suspended and never resumed,
-  such as an abandoned generator inside `yield*`, keeps its iterator locked
-  for good. Engines that use a fixed-width count should saturate rather than
-  wrap.
+- **Destructuring** can run user code, and even suspend, between `next()`
+  calls, as in `const [a = yield, b] = it;`. Without the lock, transferring
+  `it` at that point would leave `b` bound to `undefined`.
+- **Abandoned constructs.** A construct that is suspended and never resumed,
+  such as a generator dropped while inside `yield*`, keeps its iterator
+  locked for good.
 
 #### Open questions
 
@@ -318,31 +305,15 @@ other protocol call.
 
 **Which iterators take the lock.** A user-defined iterator without a hook
 can't be transferred, so locking it would serve no purpose. Consumers lock a
-user-defined iterator only if, when they acquire, it has a
+user-defined iterator only if, when they start, it has a
 `Symbol.iteratorTransfer` property, own or inherited. That check must not run
 user code (no getters, no Proxy traps), and a Proxy always takes the lock.
 Built-in iterators always take the lock. One consequence: a loop that starts
 before a hook exists stays unlocked, even if a hook is added during the loop.
 
-This is why acquiring returns a Lock Record and releasing consumes it (see
-[Lock invariants](#lock-invariants)). A consumer that took no lock releases
-nothing, so it can't release a lock that another consumer took later.
-
-**Engine cost.** Engines can make locking almost free for iterators without
-hooks:
-
-- a protector that stays valid until any object gets a
-  `Symbol.iteratorTransfer` property;
-- in optimized code, proving from the iterator's map and prototype chain
-  that there is no hook.
-
 A [V8 prototype](https://github.com/jasnell/node/tree/prototype-iterator-transfer)
-implements both. With them, loops over hookless user-defined iterators run
-about as fast as without the lock, and built-in iterators are unaffected.
-
-**Open:** specifying the check for a hook without user code. `HasProperty`
-would call a Proxy's `has` trap. The prototype instead walks the prototype
-chain and treats any exotic object as possibly having a hook.
+implements this, including the lock, at little cost for iterators that
+have no hook.
 
 #### Alternatives considered
 
