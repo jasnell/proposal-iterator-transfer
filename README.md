@@ -10,13 +10,11 @@ not stop the returned iterator from being shared (see
 
 ## Status
 
-**Stage:** 0
+**Stage:** 1
 
 **Champion(s):** James M Snell (@jasnell)
 
 **Author(s):** James M Snell (@jasnell)
-
-This proposal has not yet been presented to TC39.
 
 ## Motivation
 
