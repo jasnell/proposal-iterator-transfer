@@ -121,12 +121,13 @@ reader.read().then(console.log);  // Consumes 'b'
 
 ---
 
-# Only Inactive Iterators Can Be Transferred
+# Only Inactive, Unlocked Iterators Can Be Transferred
 
-`transfer()` throws `TypeError` if the iterator is active:
+`transfer()` throws `TypeError` if the iterator is active or locked:
 
 - A generator that is currently running
 - An async iterator with pending requests
+- An iterator a language construct or consuming built-in is using (`for-of`, `yield*`, `Array.from`, ...)
 
 ```js
 async function* agen() {
@@ -143,6 +144,40 @@ const t = ag.transfer(); // OK
 ```
 
 Requests made on the original settle on the original. The new iterator starts with an empty queue.
+
+---
+
+# Iteration Locks
+
+Between `next()` calls a loop's iterator is idle, so the loop needs its own protection
+
+```js
+const g = gen();
+
+for (const x of g) {
+  g.transfer();         // TypeError: cannot transfer a locked iterator
+}
+
+const t = g.transfer(); // OK: the loop has released its lock
+```
+
+Who takes the lock:
+
+- **Language constructs:** `for-of`, `for-await-of`, `yield*`, destructuring, spread
+- **Consuming built-ins:** `Array.from`, `Promise.all`, `new Map()`, `toArray`, ...
+
+---
+
+# Iteration Locks: Mechanism
+
+- New internal slot `[[IterationLockCount]]`, initially 0
+- Incremented on entry, decremented on any exit (after `return()` on early exit)
+- A count, not a flag: nested loops can consume the same iterator
+- Changed only via `AcquireIterationLock` / `ReleaseIterationLock`, also usable by host specs
+- Paired Lock Records keep the count from going negative
+- Only blocks `transfer()`. `next()` / `return()` / `throw()` behave as today
+
+**Open:** lazy wrappers (`map`, `Iterator.from`, `ReadableStream.from`), user-defined iterators
 
 ---
 
@@ -184,7 +219,7 @@ Three approaches under consideration:
 
 **Non-goals**
 
-- No changes to iterator consumers (`ReadableStream.from()`, `Iterator.from()`, `Array.fromAsync()`, ...)
+- No changes to iterator consumers beyond taking the lock (`ReadableStream.from()`, `Iterator.from()`, `Array.fromAsync()`, ...)
 - Whether those APIs should transfer their inputs is a separate question for those APIs
 
 **Related work**

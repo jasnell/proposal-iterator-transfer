@@ -191,16 +191,21 @@ known point. Before that point, every holder can use the iterator. After it,
 only the returned iterator can continue the sequence. Keeping the returned
 iterator from being shared is still up to the code that holds it.
 
-### Only inactive iterators can be transferred
+### Only inactive, unlocked iterators can be transferred
 
-`transfer()` throws a `TypeError` if the iterator is active. An iterator is
-active if:
+`transfer()` throws a `TypeError` if the iterator is active or locked.
+
+An iterator is **active** if:
 
 - it is a generator that is currently running. For example, `g.transfer()` is
   called from inside `g`'s own body. A re-entrant `next()` call throws in the
   same way today.
 - it is an async iterator with pending requests, such as `next()` calls whose
   promises have not settled yet.
+
+An iterator is **locked** if a language construct, such as a `for-of` loop,
+or a built-in function, such as `Array.from()`, is currently consuming it (see
+[Iteration locks](#iteration-locks)).
 
 ```js
 async function* agen() {
@@ -219,6 +224,169 @@ const t = ag.transfer(); // OK: no pending requests
 This keeps the hand-off clean. Every request made on the original iterator
 settles on the original iterator, and the new owner starts with an empty
 queue.
+
+### Iteration locks
+
+Rejecting pending requests is not enough. Between two `next()` calls, an
+iterator that a loop is consuming is suspended and has no pending requests, so
+by the rules above it is inactive. Without an extra rule, the loop body (or
+any code it calls, or any code that runs while a `for-await-of` loop is
+awaiting) could transfer the iterator out from under the loop:
+
+```js
+const g = gen();
+
+for (const x of g) {
+  console.log(x);         // 'a'
+  stash = g.transfer();   // Without a lock, this would succeed...
+}                         // ...and the loop would quietly end early,
+                          // with 'b' sent to whoever holds `stash`.
+```
+
+The loop has the same exclusive-consumer expectation as `ReadableStream.from()`,
+so it needs the same protection. To provide it, iterators get a new internal
+slot, `[[IterationLockCount]]`, which starts at 0. These consumers take the
+lock:
+
+- **Language constructs:** `for-of`, `for-await-of`, `yield*`, array
+  destructuring (binding and assignment), and spread.
+- **Built-in functions that finish consuming within the call:** `Array.from`,
+  `Array.fromAsync`, `TypedArray.from`, the `Map` / `Set` / `WeakMap` /
+  `WeakSet` constructors, `Object.fromEntries`, the `Promise.all` /
+  `allSettled` / `any` / `race` combinators, and the iterator methods that
+  consume (`toArray`, `reduce`, `forEach`, `some`, `every`, `find`).
+
+The lock works as follows:
+
+- When the consumer gets its iterator, it increments the iterator's
+  `[[IterationLockCount]]`.
+- When the consumer finishes, for any reason (the iterator is done,
+  `break`, `return`, `continue` to an outer label, or an exception), it
+  decrements the count. For early exits, this happens after the iterator is
+  closed with `return()`, so cleanup still runs on the iterator being
+  consumed.
+- `transfer()` throws a `TypeError` if `[[IterationLockCount]]` is greater
+  than 0.
+
+```js
+const g = gen();
+
+for (const x of g) {
+  g.transfer();           // TypeError: cannot transfer a locked iterator
+}
+
+const t = g.transfer();   // OK: the loop has exited and released its lock
+```
+
+The lock is a count, not a flag, because the same iterator can be consumed by
+nested loops. Many iterators, including generators and built-in iterators,
+return themselves from `[Symbol.iterator]()`:
+
+```js
+const g = gen();
+
+for (const x of g) {
+  for (const y of g) {    // Same iterator, count is now 2
+    break;                // Count drops back to 1
+  }
+  g.transfer();           // Still TypeError: the outer loop holds a lock
+}
+```
+
+The lock only stops `transfer()`. It does not stop other code from calling
+`next()`, `return()`, or `throw()` on the iterator while the loop is running.
+That works today and keeps working. The lock guarantees that the iterator the
+loop is consuming stays the live iterator for the whole loop.
+
+A generator that is suspended inside `yield*` can itself still be
+transferred. The in-progress `yield*`, and its lock on the inner iterator,
+move with it.
+
+```js
+function* inner() {
+  yield 1;
+  yield 2;
+}
+
+const src = inner();
+
+function* outer() {
+  yield* src;
+  yield 'after';
+}
+
+const o = outer();
+o.next();               // { value: 1, done: false } -- `o` is inside `yield*`
+
+src.transfer();         // TypeError: `src` is locked by the `yield*`
+const t = o.transfer(); // OK: `o` is suspended, not locked
+
+o.next();               // { value: undefined, done: true }
+t.next();               // { value: 2, done: false } -- `yield*` continues in `t`
+src.transfer();         // Still TypeError: `t` now holds the lock
+
+t.next();               // { value: 'after', done: false } -- `yield*` finished,
+                        // lock released
+src.transfer();         // OK: returns a closed iterator, since `src` is done
+```
+
+Destructuring needs the lock for the same reason. Default initializers,
+assignment targets (setters, computed member expressions), and nested patterns
+all run user code between `next()` calls, and `yield` or `await` in an
+initializer can suspend in the middle of a pattern:
+
+```js
+function* g(it) {
+  const [a = yield 'need a', b] = it;  // suspended mid-destructuring
+}
+
+const it = [undefined, 2].values();
+const gen = g(it);
+gen.next();     // { value: 'need a', done: false }
+it.transfer();  // TypeError: `it` is locked by the destructuring
+```
+
+Without the lock, `b` would silently bind `undefined`.
+
+The lock is only observable through `transfer()`. When user code can't reach
+the iterator, as in `const [a, b] = arr` or `for (const x of arr)`, engines
+can skip it entirely.
+
+#### Lock invariants
+
+The count changes only through two abstract operations, which ECMA-262 and
+host specs (such as WHATWG Streams) can use. User code can't reach them.
+
+- `AcquireIterationLock(iterator)` increments the count and returns a Lock
+  Record that holds `iterator`.
+- `ReleaseIterationLock(lockRecord)` asserts the record has not been released,
+  marks it released, and decrements the count on the iterator it holds.
+
+Because a release needs the Lock Record from a matching acquire and can happen
+only once per record, the count can't go negative. Consumers
+acquire after `GetIterator` succeeds and release at a single point that covers
+every completion. For `for await` and `yield*` over a sync iterable, the lock
+is on the sync iterator, not the async-from-sync wrapper. Host specs that take
+the lock must release it on every path, including cancellation and errors.
+
+The count can leak upward. A construct that is suspended and never resumed,
+such as an abandoned generator in the middle of a `yield*`, never releases its
+lock, so the iterator stays locked for good. Engines that store the count in a
+fixed-width integer should saturate rather than wrap.
+
+Open questions:
+
+- **Lazy wrappers.** `Iterator.from`, `map`, `filter`, `take`, `drop`,
+  `flatMap`, `Iterator.concat`, and host APIs such as `ReadableStream.from()`
+  keep their iterator for as long as the wrapper object exists. If they took
+  the lock, `g.transfer()` would throw after `g.map(...)`, which closes the
+  gap described in [Iterator helpers](#iterator-helpers). But a wrapper that
+  is dropped without `return()` would leave its source locked forever, and
+  that is a common pattern.
+- **User-defined iterators.** An ordinary object can't be given a new internal
+  slot after it is created. For iterators without the slot, the lock count may
+  need to be kept in a side table held by the engine, keyed by the iterator
+  object (see [Transferring user-defined iterators](#transferring-user-defined-iterators)).
 
 ### Iterator helpers
 
@@ -271,10 +439,10 @@ proposal documents three approaches for these iterators:
 
 ## Non-goals
 
-This proposal does not change any APIs that consume iterators, such as
-`ReadableStream.from()`, `Iterator.from()`, or `Array.fromAsync()`. Whether
-those APIs should transfer the iterators they receive is a separate question
-for those APIs.
+Apart from taking the iteration lock, this proposal does not change any APIs
+that consume iterators, such as `ReadableStream.from()`, `Iterator.from()`, or
+`Array.fromAsync()`. Whether those APIs should transfer the iterators they
+receive is a separate question for those APIs.
 
 ## Prior art and related work
 
