@@ -231,9 +231,8 @@ when user code can't reach the iterator, as in `const [a, b] = arr`.
   exists. Locking would make `g.transfer()` throw after `g.map(...)`, closing
   the gap described in [Iterator helpers](#iterator-helpers). But a wrapper
   dropped without `return()` would leave its source locked forever.
-- **User-defined iterators.** An ordinary object can't gain an internal slot
-  after it is created, so the count may need to live in a side table kept by
-  the engine.
+- **User-defined iterators.** See the
+  [proposed approach](#transferring-user-defined-iterators) below.
 
 ### Iterator helpers
 
@@ -256,17 +255,103 @@ To cut off the whole chain, transfer the source before wrapping it:
 
 Built-in iterators keep their state in internal slots, so the engine can move
 it. User-defined iterators keep state in properties or closures that the
-engine can't see. There are three possible approaches:
+engine can't see.
 
-1. **Built-ins only.** `transfer()` throws a `TypeError` on other iterators.
-   This is simple and can't fail silently, but user-defined iterators can't
-   use it.
-2. **A transfer protocol.** User-defined iterators implement a hook, such as
-   a well-known symbol method, that moves their state and closes the
-   original.
-3. **A generic fallback.** `transfer()` returns a new iterator that forwards
-   to the original. This works for any iterator, but the original can't be
-   closed, so exclusivity relies on nobody calling it directly.
+#### Proposed approach: a `Symbol.iteratorTransfer` hook
+
+User-defined iterators opt in by implementing a `Symbol.iteratorTransfer`
+method that moves their state into a new iterator and closes the original:
+
+```js
+class Counter extends Iterator {
+  #i = 0;
+  #closed = false;
+  next() {
+    if (this.#closed) return { value: undefined, done: true };
+    return { value: this.#i++, done: false };
+  }
+  [Symbol.iteratorTransfer]() {
+    const t = new Counter();
+    t.#i = this.#i;
+    this.#closed = true;
+    return t;
+  }
+}
+
+const c = new Counter();
+c.next();               // { value: 0, done: false }
+const t = c.transfer(); // calls c[Symbol.iteratorTransfer]()
+c.next();               // { value: undefined, done: true }
+t.next();               // { value: 1, done: false }
+```
+
+`Iterator.prototype.transfer()` stays the entry point:
+
+1. If the iterator is locked, throw a `TypeError`. The hook is not called.
+2. If it is a built-in iterator, move its internal state.
+3. Otherwise, call `this[Symbol.iteratorTransfer]()`. Throw a `TypeError` if
+   there is no hook, or if it returns `this` or a non-object.
+
+`Iterator.from()` wrappers forward `transfer()` to the hook of the iterator
+they wrap.
+
+Because `transfer()` performs the checks before calling the hook, the
+iteration lock applies to user-defined iterators too.
+
+**Tiered guarantees.** The guarantees for a hook are weaker than for a
+built-in iterator:
+
+| Guarantee | Built-in | User-defined (hook) |
+| --- | --- | --- |
+| Original is closed | Yes, by the engine | Only if the hook closes it |
+| Result is a new iterator that continues the sequence | Yes | Only if the hook does it; `transfer()` checks only that the result is a new object |
+| Throws while active (running, pending requests) | Yes | Only if the hook checks for itself; the engine can't see its state |
+| Throws while locked by a consumer | Yes | Yes, if the hook existed when the consumer started |
+| Transfer runs no user code | Yes | No, the hook is user code |
+
+This is the same cooperative contract that the rest of the iterator protocol
+already has. A user-defined `next()`, `return()`, or `throw()` is equally
+trusted to behave: nothing makes `return()` actually clean up, or `next()`
+stop after reporting `done`. The hook adds no new kind of trust, so
+`transfer()` on a user-defined iterator is a cooperative request, like any
+other protocol call.
+
+**Which iterators take the lock.** A user-defined iterator without a hook
+can't be transferred, so locking it would serve no purpose. Consumers lock a
+user-defined iterator only if, when they acquire, it has a
+`Symbol.iteratorTransfer` property, own or inherited. That check must not run
+user code (no getters, no Proxy traps), and a Proxy always takes the lock.
+Built-in iterators always take the lock. One consequence: a loop that starts
+before a hook exists stays unlocked, even if a hook is added during the loop.
+
+This is why acquiring returns a Lock Record and releasing consumes it (see
+[Lock invariants](#lock-invariants)). A consumer that took no lock releases
+nothing, so it can't release a lock that another consumer took later.
+
+**Engine cost.** Engines can make locking almost free for iterators without
+hooks:
+
+- a protector that stays valid until any object gets a
+  `Symbol.iteratorTransfer` property;
+- in optimized code, proving from the iterator's map and prototype chain
+  that there is no hook.
+
+A [V8 prototype](https://github.com/jasnell/node/tree/prototype-iterator-transfer)
+implements both. With them, loops over hookless user-defined iterators run
+about as fast as without the lock, and built-in iterators are unaffected.
+
+**Open:** specifying the check for a hook without user code. `HasProperty`
+would call a Proxy's `has` trap. The prototype instead walks the prototype
+chain and treats any exotic object as possibly having a hook.
+
+#### Alternatives considered
+
+- **Built-ins only.** `transfer()` throws on every other iterator. Simple,
+  but user-defined iterators can't take part.
+- **Overriding `transfer()` directly.** No new symbol is needed, but the
+  override replaces the built-in method, so nothing checks the lock.
+- **A generic fallback.** `transfer()` returns a forwarding wrapper. This
+  works for any iterator, but the original can't be closed.
 
 ## Non-goals
 
